@@ -1,8 +1,8 @@
 // Package server implements the HTTP webhook contract agentgateway's
-// promptGuard expects: GET /healthz, POST /request, POST /response. It
-// scans chat bodies through a guard.Scanner and turns the result into a
-// guard.ActionResponse that tells agentgateway whether to pass, mask, or
-// reject the traffic.
+// promptGuard expects: GET /healthz, POST /request, POST /response, plus
+// POST /response/stream for streamed responses. It scans chat bodies through a
+// guard.Scanner and turns the result into a guard.ActionResponse that tells
+// agentgateway whether to pass, mask, or reject the traffic.
 package server
 
 import (
@@ -68,7 +68,8 @@ func (o *outcomeSummary) addFindings(findings []string) {
 }
 
 // New returns a Server that scans request and response bodies using scanner
-// and records one evaluation per /request or /response decision to recorder.
+// and records one evaluation per /request, /response or /response/stream
+// decision to recorder.
 //
 // By default (batchScan false, SCAN_MODE=gated), a multi-message conversation
 // is first gated by one scan of the whole joined blob to decide block/no-block
@@ -81,8 +82,8 @@ func (o *outcomeSummary) addFindings(findings []string) {
 // with no gate and no per-message follow-up - cheaper, but a mask can only
 // overwrite one whole message, so it is only safe for single-turn prompts.
 //
-// requestTimeout bounds each whole /request or /response evaluation across all
-// of its scan calls; a scan cut off by it fails closed as a timeout. Zero means
+// requestTimeout bounds each whole /request, /response or /response/stream
+// evaluation across all of its scan calls; a scan cut off by it fails closed as a timeout. Zero means
 // no bound beyond each scan call's own timeout.
 func New(scanner guard.Scanner, batchScan bool, recorder EvaluationRecorder, requestTimeout time.Duration) *Server {
 	return &Server{scanner: scanner, batchScan: batchScan, recorder: recorder, requestTimeout: requestTimeout}
@@ -97,12 +98,13 @@ func (s *Server) evaluationContext(ctx context.Context) (context.Context, contex
 }
 
 // Routes returns the HTTP handler exposing the webhook's healthz, request,
-// and response endpoints.
+// response and streamed response endpoints.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("POST /request", s.handleRequest)
 	mux.HandleFunc("POST /response", s.handleResponse)
+	mux.HandleFunc("POST /response/stream", s.handleStreamResponse)
 	return mux
 }
 
@@ -314,7 +316,8 @@ func singleRequestMaskedContent(decision guard.ActionResponse) (string, bool) {
 	return maskedBody.Messages[0].Content, true
 }
 
-// responseEnvelope is the JSON envelope agentgateway posts to /response.
+// responseEnvelope is the JSON envelope agentgateway posts to /response and
+// /response/stream.
 type responseEnvelope struct {
 	Body guard.ChatResponseBody `json:"body"`
 }
@@ -326,14 +329,39 @@ type responseEnvelope struct {
 // rejecting it, meaning neither can surface as a raw 5xx to agentgateway.
 func (s *Server) handleResponse(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	summary := s.decideResponse(r)
+
+	logDecision("response", summary.outcome, actionKind(summary.decision.Action), summary.scanned, summary.masked)
+	s.record(r.Context(), telemetry.TargetLLMOutput, start, summary)
+	writeJSON(w, summary.decision)
+}
+
+// handleStreamResponse scans one window of a streamed chat response, as
+// agentgateway sends it with promptGuard streaming enabled. agentgateway does
+// not apply a mask to streamed content, so this path rejects anything that is
+// not cleared (see streamDecision), which makes agentgateway end the stream
+// with a guardrail_blocked event instead of passing the content through.
+func (s *Server) handleStreamResponse(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	summary := streamDecision(s.decideResponse(r))
+
+	logDecision("response_stream", summary.outcome, actionKind(summary.decision.Action), summary.scanned, summary.masked)
+	s.record(r.Context(), telemetry.TargetLLMOutput, start, summary)
+	writeJSON(w, summary.decision)
+}
+
+// decideResponse decodes a response envelope from r and makes the /response
+// decision for it: a malformed body masks every choice to empty, and anything
+// else goes through the configured scan mode.
+func (s *Server) decideResponse(r *http.Request) outcomeSummary {
 	var envelope responseEnvelope
 	if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
-		log.Printf("server: invalid /response body: %v", err)
-		decision := maskAction(envelope.Body, "invalid response body")
-		logDecision("response", "n/a", "mask", 0, 0)
-		s.record(r.Context(), telemetry.TargetLLMOutput, start, outcomeSummary{decision: decision, errorType: telemetry.ErrorInvalidRequest})
-		writeJSON(w, decision)
-		return
+		log.Printf("server: invalid %s body: %v", r.URL.Path, err)
+		return outcomeSummary{
+			decision:  maskAction(envelope.Body, "invalid response body"),
+			outcome:   "n/a",
+			errorType: telemetry.ErrorInvalidRequest,
+		}
 	}
 
 	decideFn := s.decideResponseGated
@@ -342,11 +370,30 @@ func (s *Server) handleResponse(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.evaluationContext(r.Context())
 	defer cancel()
-	summary := decideFn(ctx, envelope.Body)
+	return decideFn(ctx, envelope.Body)
+}
 
-	logDecision("response", summary.outcome, actionKind(summary.decision.Action), summary.scanned, summary.masked)
-	s.record(r.Context(), telemetry.TargetLLMOutput, start, summary)
-	writeJSON(w, summary.decision)
+// streamDecision turns a /response decision into one agentgateway can apply to
+// a stream, where a mask would be dropped and the content passed through. A
+// pass stays a pass and every mask becomes a reject: 400 for a malformed body,
+// 503 for a failed scan, and 403 for a block or a redaction. Nothing is
+// rewritten, so the masked count drops to 0.
+func streamDecision(summary outcomeSummary) outcomeSummary {
+	if actionKind(summary.decision.Action) != "mask" {
+		return summary
+	}
+	status, reason := http.StatusForbidden, summary.decision.Action.Reason
+	switch {
+	case summary.errorType == telemetry.ErrorInvalidRequest:
+		status = http.StatusBadRequest
+	case summary.errorType != "":
+		status = http.StatusServiceUnavailable
+	case !guard.IsBlockedOutcome(summary.outcome):
+		reason = "Blocked by F5 AI Guardrails: streamed response needs redaction"
+	}
+	summary.decision = rejectAction(status, reason)
+	summary.masked = 0
+	return summary
 }
 
 // decideResponseBatch joins the whole response body into one blob and scans
@@ -555,8 +602,7 @@ func rejectAction(statusCode int, message string) guard.ActionResponse {
 }
 
 // maskAction builds a mask ActionResponse that replaces every choice's
-// content in body, carrying no status_code since the response path never
-// rejects.
+// content in body, carrying no status_code since /response never rejects.
 func maskAction(body guard.ChatResponseBody, reason string) guard.ActionResponse {
 	return guard.ActionResponse{
 		Action: guard.Action{
@@ -567,16 +613,16 @@ func maskAction(body guard.ChatResponseBody, reason string) guard.ActionResponse
 }
 
 // logDecision logs exactly one line per webhook decision: the direction
-// ("request" or "response"), the most severe scan outcome seen ("n/a" when no
-// scan ran), the resulting action kind, and how many scan calls it took to
-// reach it and how many messages/choices ended up masked. It never logs
-// message content or secrets.
+// ("request", "response" or "response_stream"), the most severe scan outcome
+// seen ("n/a" when no scan ran), the resulting action kind, and how many scan
+// calls it took to reach it and how many messages/choices ended up masked. It
+// never logs message content or secrets.
 func logDecision(direction, outcome, kind string, scanned, masked int) {
 	log.Printf("server: direction=%s outcome=%q action=%s scanned=%d masked=%d", direction, outcome, kind, scanned, masked)
 }
 
-// record emits one evaluation for a finished /request or /response decision
-// that started at start.
+// record emits one evaluation for a finished /request, /response or
+// /response/stream decision that started at start.
 func (s *Server) record(ctx context.Context, target string, start time.Time, summary outcomeSummary) {
 	s.recorder.RecordEvaluation(ctx, telemetry.Evaluation{
 		Target:    target,
@@ -588,24 +634,25 @@ func (s *Server) record(ctx context.Context, target string, start time.Time, sum
 }
 
 // KnownEvaluations lists every target, decision and error type combination the server records,
-// for telemetry.Recorder.InitEvaluations. /response never rejects, so it has no deny series. A failed
-// /request rejects (deny) and a failed /response masks (modify), matching requestScanFailed,
-// responseScanFailed and the invalid-body paths.
+// for telemetry.Recorder.InitEvaluations. A failed /request rejects (deny), a failed /response
+// masks (modify) and a failed /response/stream rejects (deny), matching requestScanFailed,
+// responseScanFailed, streamDecision and the invalid-body paths. Only /response/stream gives
+// llm_output a deny series.
 func KnownEvaluations() []telemetry.Evaluation {
 	targets := []struct {
-		name            string
-		decisions       []string
-		failureDecision string
+		name             string
+		decisions        []string
+		failureDecisions []string
 	}{
 		{
-			name:            telemetry.TargetLLMInput,
-			decisions:       []string{telemetry.DecisionAllow, telemetry.DecisionModify, telemetry.DecisionDeny},
-			failureDecision: telemetry.DecisionDeny,
+			name:             telemetry.TargetLLMInput,
+			decisions:        []string{telemetry.DecisionAllow, telemetry.DecisionModify, telemetry.DecisionDeny},
+			failureDecisions: []string{telemetry.DecisionDeny},
 		},
 		{
-			name:            telemetry.TargetLLMOutput,
-			decisions:       []string{telemetry.DecisionAllow, telemetry.DecisionModify},
-			failureDecision: telemetry.DecisionModify,
+			name:             telemetry.TargetLLMOutput,
+			decisions:        []string{telemetry.DecisionAllow, telemetry.DecisionModify, telemetry.DecisionDeny},
+			failureDecisions: []string{telemetry.DecisionModify, telemetry.DecisionDeny},
 		},
 	}
 	errorTypes := append(guard.ScanErrorTypes(), telemetry.ErrorInvalidRequest)
@@ -615,12 +662,14 @@ func KnownEvaluations() []telemetry.Evaluation {
 		for _, decision := range target.decisions {
 			series = append(series, telemetry.Evaluation{Target: target.name, Decision: decision})
 		}
-		for _, errorType := range errorTypes {
-			series = append(series, telemetry.Evaluation{
-				Target:    target.name,
-				Decision:  target.failureDecision,
-				ErrorType: errorType,
-			})
+		for _, decision := range target.failureDecisions {
+			for _, errorType := range errorTypes {
+				series = append(series, telemetry.Evaluation{
+					Target:    target.name,
+					Decision:  decision,
+					ErrorType: errorType,
+				})
+			}
 		}
 	}
 	return series
