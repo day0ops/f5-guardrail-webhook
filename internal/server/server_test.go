@@ -1225,6 +1225,7 @@ func TestRecord_MalformedRequestIsInvalidRequest(t *testing.T) {
 	}{
 		{"/request", telemetry.TargetLLMInput, telemetry.DecisionDeny},
 		{"/response", telemetry.TargetLLMOutput, telemetry.DecisionModify},
+		{"/response/stream", telemetry.TargetLLMOutput, telemetry.DecisionDeny},
 	}
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
@@ -1320,10 +1321,10 @@ func knownSeries(e telemetry.Evaluation) bool {
 }
 
 func TestKnownEvaluations_CoversEveryRecordedFailure(t *testing.T) {
-	for _, path := range []string{"/request", "/response"} {
-		body := recordRequestBody
-		if path == "/response" {
-			body = recordResponseBody
+	for _, path := range []string{"/request", "/response", "/response/stream"} {
+		body := recordResponseBody
+		if path == "/request" {
+			body = recordRequestBody
 		}
 		for _, kind := range guard.ScanErrorTypes() {
 			t.Run(path+"/"+kind, func(t *testing.T) {
@@ -1355,7 +1356,7 @@ func TestKnownEvaluations_MatchesPossibleDecisionsPerTarget(t *testing.T) {
 		{telemetry.TargetLLMInput, telemetry.DecisionDeny, true},
 		{telemetry.TargetLLMOutput, telemetry.DecisionAllow, true},
 		{telemetry.TargetLLMOutput, telemetry.DecisionModify, true},
-		{telemetry.TargetLLMOutput, telemetry.DecisionDeny, false},
+		{telemetry.TargetLLMOutput, telemetry.DecisionDeny, true},
 	}
 	for _, tt := range tests {
 		if got := knownSeries(telemetry.Evaluation{Target: tt.target, Decision: tt.decision}); got != tt.want {
@@ -1496,6 +1497,12 @@ func TestEmptyContentIsNotScanned(t *testing.T) {
 			body:      `{"body":{"choices":[{"message":{"content":""}}]}}`,
 			wantCalls: nil,
 		},
+		{
+			name:      "empty stream window makes no calls",
+			path:      "/response/stream",
+			body:      `{"body":{"choices":[{"message":{"content":" "}}]}}`,
+			wantCalls: nil,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1542,6 +1549,7 @@ func TestRequestTimeoutBoundsTheWholeEvaluation(t *testing.T) {
 	}{
 		{"/request", `{"body":{"messages":[{"role":"user","content":"a"},{"role":"user","content":"b"}]}}`, telemetry.DecisionDeny},
 		{"/response", `{"body":{"choices":[{"message":{"content":"a"}},{"message":{"content":"b"}}]}}`, telemetry.DecisionModify},
+		{"/response/stream", `{"body":{"choices":[{"message":{"content":"a"}}]}}`, telemetry.DecisionDeny},
 	}
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
@@ -1563,5 +1571,155 @@ func TestRequestTimeoutBoundsTheWholeEvaluation(t *testing.T) {
 				t.Errorf("evaluation = %+v, want %s with error type timeout", got, tt.wantDecision)
 			}
 		})
+	}
+}
+
+// streamWindow is one window of a streamed response, the single-choice shape agentgateway posts to /response/stream.
+const streamWindow = `{"body":{"choices":[{"message":{"role":"assistant","content":"card 4111 1111 1111 1111"}}]}}`
+
+func TestStreamResponse_RejectsAnythingNotCleared(t *testing.T) {
+	scanErr := &guard.ScanError{Kind: guard.ScanErrorVendorUnreachable, Err: errors.New("down")}
+	tests := []struct {
+		name       string
+		scanner    *fakeScanner
+		body       string
+		wantStatus int // 0 means a pass
+		wantReason string
+	}{
+		{
+			name:       "cleared passes",
+			scanner:    &fakeScanner{result: guard.ScanResult{Outcome: "cleared"}},
+			body:       streamWindow,
+			wantReason: "cleared",
+		},
+		{
+			name:       "blocked rejects with the F5 reason",
+			scanner:    &fakeScanner{result: guard.ScanResult{Outcome: "blocked", Reason: "toxicity"}},
+			body:       streamWindow,
+			wantStatus: http.StatusForbidden,
+			wantReason: "Blocked by F5 AI Guardrails: toxicity",
+		},
+		{
+			name:       "redacted rejects instead of masking",
+			scanner:    &fakeScanner{result: guard.ScanResult{Outcome: "redacted", RedactedInput: "card [REDACTED]"}},
+			body:       streamWindow,
+			wantStatus: http.StatusForbidden,
+			wantReason: "Blocked by F5 AI Guardrails: streamed response needs redaction",
+		},
+		{
+			name:       "cleared with rewritten text rejects instead of masking",
+			scanner:    &fakeScanner{result: guard.ScanResult{Outcome: "cleared", RedactedInput: "card ****"}},
+			body:       streamWindow,
+			wantStatus: http.StatusForbidden,
+			wantReason: "Blocked by F5 AI Guardrails: streamed response needs redaction",
+		},
+		{
+			name:       "failed scan rejects with 503",
+			scanner:    &fakeScanner{err: scanErr},
+			body:       streamWindow,
+			wantStatus: http.StatusServiceUnavailable,
+			wantReason: "F5 AI Guardrails response scan failed (vendor_unreachable)",
+		},
+		{
+			name:       "malformed body rejects with 400",
+			scanner:    &fakeScanner{},
+			body:       `not json`,
+			wantStatus: http.StatusBadRequest,
+			wantReason: "invalid response body",
+		},
+	}
+	for _, mode := range []struct {
+		name      string
+		batchScan bool
+	}{{"gated", false}, {"batch", true}} {
+		for _, tt := range tests {
+			t.Run(mode.name+"/"+tt.name, func(t *testing.T) {
+				scanner := *tt.scanner
+				srv, _ := newRecordingServer(&scanner, mode.batchScan)
+				ts := httptest.NewServer(srv.Routes())
+				defer ts.Close()
+
+				resp, err := http.Post(ts.URL+"/response/stream", "application/json", strings.NewReader(tt.body))
+				if err != nil {
+					t.Fatalf("POST /response/stream: %v", err)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("transport status = %d, want %d", resp.StatusCode, http.StatusOK)
+				}
+
+				action := decodeAction(t, resp)
+				if got, _ := action["reason"].(string); got != tt.wantReason {
+					t.Errorf("action.reason = %q, want %q", got, tt.wantReason)
+				}
+				if tt.wantStatus == 0 {
+					if action["body"] != nil || action["status_code"] != nil {
+						t.Errorf("action = %#v, want a pass", action)
+					}
+					return
+				}
+				if got, _ := action["status_code"].(float64); int(got) != tt.wantStatus {
+					t.Errorf("action.status_code = %v, want %d", action["status_code"], tt.wantStatus)
+				}
+				if got, _ := action["body"].(string); got != tt.wantReason {
+					t.Errorf("action.body = %#v, want the reason string %q", action["body"], tt.wantReason)
+				}
+			})
+		}
+	}
+}
+
+func TestStreamResponse_ScansAsResponseWithOneCallPerWindow(t *testing.T) {
+	scanner := &fakeScanner{result: guard.ScanResult{Outcome: "cleared"}}
+	ts := httptest.NewServer(newPerMessageServer(scanner).Routes())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/response/stream", "application/json", strings.NewReader(streamWindow))
+	if err != nil {
+		t.Fatalf("POST /response/stream: %v", err)
+	}
+	resp.Body.Close()
+
+	want := []scannerCall{{text: "card 4111 1111 1111 1111", direction: "response"}}
+	if !slices.Equal(scanner.calls, want) {
+		t.Errorf("scanner.calls = %+v, want %+v", scanner.calls, want)
+	}
+}
+
+func TestStreamResponse_LogsRejectWithNothingMasked(t *testing.T) {
+	buf := captureLog(t)
+	scanner := &fakeScanner{result: guard.ScanResult{Outcome: "redacted", RedactedInput: "card [REDACTED]"}}
+	ts := httptest.NewServer(newPerMessageServer(scanner).Routes())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/response/stream", "application/json", strings.NewReader(streamWindow))
+	if err != nil {
+		t.Fatalf("POST /response/stream: %v", err)
+	}
+	resp.Body.Close()
+
+	want := `server: direction=response_stream outcome="redacted" action=reject scanned=1 masked=0`
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("log = %q, want it to contain %q", buf.String(), want)
+	}
+}
+
+func TestRecord_StreamResponseRejectIsDenyWithFindings(t *testing.T) {
+	scanner := &fakeScanner{result: guard.ScanResult{Outcome: "redacted", RedactedInput: "x", Findings: []string{"Card Number"}}}
+	got := postRecorded(t, scanner, false, "/response/stream", recordResponseBody)
+
+	if got.Target != telemetry.TargetLLMOutput || got.Decision != telemetry.DecisionDeny || got.ErrorType != "" {
+		t.Errorf("evaluation = %+v, want target %q, decision %q, no error type", got, telemetry.TargetLLMOutput, telemetry.DecisionDeny)
+	}
+	if want := []string{"Card Number"}; !slices.Equal(got.Findings, want) {
+		t.Errorf("Findings = %v, want %v", got.Findings, want)
+	}
+}
+
+func TestRecord_StreamResponseScanErrorIsDenyWithErrorType(t *testing.T) {
+	scanner := &fakeScanner{err: &guard.ScanError{Kind: guard.ScanErrorTimeout, Err: errors.New("x")}}
+	got := postRecorded(t, scanner, false, "/response/stream", recordResponseBody)
+
+	if got.Target != telemetry.TargetLLMOutput || got.Decision != telemetry.DecisionDeny || got.ErrorType != "timeout" {
+		t.Errorf("evaluation = %+v, want target %q, decision %q, error type %q", got, telemetry.TargetLLMOutput, telemetry.DecisionDeny, "timeout")
 	}
 }

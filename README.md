@@ -11,6 +11,7 @@ HTTP adapter for [agentgateway](https://agentgateway.dev)'s `promptGuard` webhoo
 - `GET /healthz` - liveness/readiness check.
 - `POST /request` - scans the prompt against F5's Scan API. A blocked/flagged/rejected outcome rejects (403); redacted content masks the prompt; a malformed body rejects (400); a failed scan call rejects (503).
 - `POST /response` - scans the response. This path never rejects: a blocked outcome masks the content to empty, redacted content masks with the redacted text, and a failed scan call also masks rather than raising a raw 5xx.
+- `POST /response/stream` - scans one window of a streamed response. agentgateway does not apply a mask to streamed content, so this path rejects anything that is not cleared: a blocked or redacted outcome rejects (403), a malformed body rejects (400) and a failed scan call rejects (503). agentgateway then ends the stream with a `guardrail_blocked` error event. See [Streamed responses](#streamed-responses).
 - Only `cleared` lets content through. An unrecognised or empty outcome, or `redacted` without redacted text, counts as a failed scan (`vendor_invalid_response`), so it fails closed.
 
 > [!IMPORTANT]
@@ -25,7 +26,7 @@ HTTP adapter for [agentgateway](https://agentgateway.dev)'s `promptGuard` webhoo
 | `CAI_PROJECT`             | required | F5 project to scan against: its id, friendlyId or display name                                                                                                                                                                                                                                |
 | `PORT`                    | `8000`   | HTTP listen port                                                                                                                                                                                                                                                                              |
 | `SCAN_TIMEOUT_SECONDS`    | `15`     | Per-scan-call timeout, in seconds                                                                                                                                                                                                                                                             |
-| `REQUEST_TIMEOUT_SECONDS` | `20`     | Timeout for a whole `/request` or `/response` evaluation across all its scan calls, in seconds. When it runs out the evaluation fails closed as `timeout`. Shutdown waits this long for in-flight evaluations.                                                                                |
+| `REQUEST_TIMEOUT_SECONDS` | `20`     | Timeout for a whole `/request`, `/response` or `/response/stream` evaluation across all its scan calls, in seconds. When it runs out the evaluation fails closed as `timeout`. Shutdown waits this long for in-flight evaluations.                                                                                |
 | `SCAN_MODE`               | `gated`  | `gated`: one scan of the whole conversation decides block/no-block, then each message is scanned and redacted individually (1 call for a single message, 1+N otherwise). `batch`: one scan of the whole conversation only - cheaper, single-turn-safe only. Any other value is a fatal error. |
 
 ## Metrics
@@ -46,11 +47,12 @@ Metrics are off unless `OTEL_METRICS_EXPORTER` is set to `prometheus`, `otlp`, `
 | `guardrail.findings`            | Counter, `{finding}`    | `guardrail.provider.name`, `guardrail.target.type`, `guardrail.risk.category`                               |
 
 - `guardrail.provider.name` is always `f5`.
-- `guardrail.target.type` is `llm_input` (`/request`) or `llm_output` (`/response`).
-- `guardrail.decision.type` is `allow`, `modify` or `deny`. A failed request scan records `deny`; a failed response scan records `modify`.
+- `guardrail.target.type` is `llm_input` (`/request`) or `llm_output` (`/response` and `/response/stream`).
+- `guardrail.decision.type` is `allow`, `modify` or `deny`. A failed scan records `deny` on `/request` and `/response/stream`, and `modify` on `/response`.
 - `error.type` is one of `timeout`, `canceled` (agentgateway abandoned the webhook call), `vendor_http_error`, `vendor_unreachable`, `vendor_invalid_response` or `invalid_request`, or the standard OTel fallback `_OTHER` for an unclassified error.
 - Every `guardrail.evaluations` series the adapter can emit starts at 0 on startup, so Prometheus `rate()` and `increase()` count the first evaluation. `guardrail.findings` cannot start at 0 because risk categories come from the F5 project.
 - Findings are counted once per decision. No message content or redacted text is ever used as an attribute.
+- On `/response/stream` each window of a streamed response is its own decision, so a streamed response records one evaluation per window, and `llm_output` counts mix buffered responses and stream windows.
 - The F5 client is also instrumented by otelhttp, which adds the standard `http.client.request.duration` histogram for calls to the Scan API.
 
 ## Wiring it into agentgateway
@@ -71,7 +73,26 @@ spec:
 ```
 
 > [!NOTE]
-> Both endpoints always answer HTTP 200. The decision lives in the JSON body, not the transport status: `{"action": {"body"?, "status_code"?, "reason"}}`.
+> Every endpoint always answers HTTP 200. The decision lives in the JSON body, not the transport status: `{"action": {"body"?, "status_code"?, "reason"}}`.
+
+### Streamed responses
+
+This describes agentgateway `v2026.12.1`. By default agentgateway runs response guards on buffered responses only. With `promptGuard.streaming: Enabled` it also checks streamed responses, in windows of about 1 KB of text plus a 256-byte overlap, and sends each window to the webhook as a single choice. It does not apply a mask to a window, so `/response` cannot change a stream. Send streamed windows to `/response/stream` instead by setting the webhook's `:path` from `llm.streaming`:
+
+```yaml
+spec:
+  backend:
+    ai:
+      promptGuard:
+        streaming: Enabled
+        response:
+          - webhook:
+              backendRef: { name: f5-guardrail-webhook, port: 8000 }
+              headers:
+                ":path": 'default(llm.streaming, true) ? "/response/stream" : "/response"'
+```
+
+Non-streamed responses keep masking. On a stream, flagged content is cut off rather than redacted: the client gets the text that passed before the flagged window, then a `guardrail_blocked` error event. The HTTP status is already 200 by then. If `llm.streaming` is missing, the `default` routes the response to `/response/stream`, so content F5 flags is rejected rather than passed unmasked. The overlap lets a later window catch a finding that started in the one before, but that earlier window has already been delivered, so the first part of a finding that straddles a window boundary reaches the client. Each window costs one Scan API call, and content that spans more than the overlap can be missed.
 
 ## Development
 
